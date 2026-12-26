@@ -1,0 +1,243 @@
+import contextlib
+import datetime
+import sqlite3
+import os
+
+
+from data_loader import load_employees, load_preferences
+from error_log import data_errors
+
+DB_FILE = os.environ.get("HR_DB_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "hr.db")
+DEFAULT_COMPANY = 1
+DEFAULT_COMPANY_NAME = "My Company"
+NOT_PROVIDED = "Not provided"
+
+# Only these fields can be changed through update_field (keeps SQL safe)
+FIELD_COLUMNS = {
+    "name": "name", "birthday": "birthday", "joining_date": "joining_date",
+    "color": "color", "snack": "snack", "recognition": "recognition",
+}
+
+SCHEMA = """
+
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id    INTEGER NOT NULL REFERENCES companies(id),
+    email         TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS change_requests (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id       INTEGER NOT NULL REFERENCES companies(id),
+    user_id          INTEGER NOT NULL REFERENCES users(id),
+    subject          TEXT NOT NULL,
+    details          TEXT NOT NULL,
+    size             TEXT NOT NULL,
+    billing          TEXT NOT NULL,
+    discount_percent INTEGER NOT NULL DEFAULT 0,
+    priority         INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'open',
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS companies (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS employees (
+    company_id   INTEGER NOT NULL REFERENCES companies(id),
+    id           INTEGER NOT NULL,
+    name         TEXT NOT NULL,
+    birthday     TEXT,
+    joining_date TEXT,
+    color        TEXT NOT NULL DEFAULT '',
+    snack        TEXT NOT NULL DEFAULT '',
+    recognition  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (company_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS login_failures (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    email        TEXT NOT NULL,
+    attempted_at TEXT NOT NULL
+);
+"""
+
+INSERT_SQL = ("INSERT INTO employees (company_id, id, name, birthday, joining_date, "
+              "color, snack, recognition) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+
+
+@contextlib.contextmanager
+def connect(path=None):
+    """Open the database. Commits on success, rolls back on any error."""
+    conn = sqlite3.connect(path or DB_FILE)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def init_db(path=None):
+    """Create the tables if they don't exist. Safe to call every time."""
+    with connect(path) as conn:
+        conn.executescript(SCHEMA)
+
+        columns = [r["name"] for r in conn.execute("PRAGMA table_info(companies)")]
+
+        if "plan" not in columns:
+            conn.execute("ALTER TABLE companies ADD COLUMN plan TEXT NOT NULL DEFAULT 'basic'")
+
+        conn.execute("INSERT OR IGNORE INTO companies (id, name) VALUES (?, ?)",
+                     (DEFAULT_COMPANY, DEFAULT_COMPANY_NAME))
+
+
+def create_company(name, path=None):
+    name = (name or "").strip()
+
+    if not name:
+        raise ValueError("Company name cannot be empty.")
+
+    with connect(path) as conn:
+        return conn.execute("INSERT INTO companies (name) VALUES (?)", (name,)).lastrowid
+
+
+def _to_text(value):
+    return value.isoformat() if isinstance(value, datetime.date) else None
+
+
+def _to_date(text):
+    try:
+        return datetime.date.fromisoformat(text) if text else None
+    except ValueError:
+        return None
+
+
+# ---------- Reading ----------
+def load_all(company_id=DEFAULT_COMPANY, path=None):
+    """Returns (employees, preferences, common), the same shapes the CSV loader gives."""
+    employees, preferences, common = {}, {}, {}
+
+    with connect(path) as conn:
+        rows = conn.execute("SELECT * FROM employees WHERE company_id = ? ORDER BY id",
+                            (company_id,)).fetchall()
+
+    for row in rows:
+        employees[row["id"]] = {
+            "name": row["name"],
+            "birthday": _to_date(row["birthday"]),
+            "joining_date": _to_date(row["joining_date"]),
+        }
+        preferences[row["id"]] = {
+            "color": row["color"] or NOT_PROVIDED,
+            "snack": row["snack"] or NOT_PROVIDED,
+            "recognition": row["recognition"] or NOT_PROVIDED,
+        }
+        common[row["id"]] = {**employees[row["id"]], **preferences[row["id"]]}
+
+    return employees, preferences, common
+
+
+# ---------- Writing ----------
+def add_employees(emps, company_id=DEFAULT_COMPANY, path=None):
+    """Add many employees in one step: either all are saved, or none."""
+    rows = [(company_id, e["id"], e["name"], _to_text(e["birthday"]),
+             _to_text(e["joining_date"]), e["color"], e["snack"], e["recognition"])
+            for e in emps]
+
+    try:
+        with connect(path) as conn:
+            conn.executemany(INSERT_SQL, rows)
+    except sqlite3.IntegrityError as error:
+        raise ValueError("An employee ID already exists, or the company does not "
+                         "exist. Nothing was saved.") from error
+
+
+def add_employee(emp, company_id=DEFAULT_COMPANY, path=None):
+    add_employees([emp], company_id, path)
+
+
+def update_field(emp_id, field, value, company_id=DEFAULT_COMPANY, path=None):
+    column = FIELD_COLUMNS.get(field)
+
+    if column is None:
+        raise ValueError(f"Unknown field: {field}")
+
+    if isinstance(value, datetime.date):
+        value = value.isoformat()
+
+    with connect(path) as conn:
+        cursor = conn.execute(
+            f"UPDATE employees SET {column} = ? WHERE company_id = ? AND id = ?",
+            (value, company_id, emp_id))
+
+        if cursor.rowcount == 0:
+            raise ValueError("Employee not found.")
+
+
+def delete_employee(emp_id, company_id=DEFAULT_COMPANY, path=None):
+    with connect(path) as conn:
+        cursor = conn.execute("DELETE FROM employees WHERE company_id = ? AND id = ?",
+                              (company_id, emp_id))
+
+        if cursor.rowcount == 0:
+            raise ValueError("Employee not found.")
+
+
+def backup_database(path=None):
+    """Copy the database to <name>.bak (replacing the previous backup)."""
+    path = path or DB_FILE
+    target = path + ".bak"
+    source, destination = sqlite3.connect(path), sqlite3.connect(target)
+
+    try:
+        source.backup(destination)
+    finally:
+        destination.close()
+        source.close()
+
+    return target
+
+
+# ---------- One-time copy from the CSV files ----------
+def migrate_from_csv(company_id=DEFAULT_COMPANY, path=None):
+    """Copy employee.csv and preference.csv into the database. The CSV files are
+    only read. Refuses to run if the company already has employees."""
+    init_db(path)
+
+    with connect(path) as conn:
+        existing = conn.execute("SELECT COUNT(*) FROM employees WHERE company_id = ?",
+                                (company_id,)).fetchone()[0]
+
+    if existing:
+        raise ValueError(f"The database already holds {existing} employee(s). "
+                         "Nothing was copied.")
+
+    errors_before = len(data_errors)
+    employees = load_employees()          # exits with a message if a file is missing
+    preferences = load_preferences()
+    load_problems = len(data_errors) - errors_before
+
+    rows = []
+
+    for emp_id, e in employees.items():
+        p = preferences.get(emp_id, {})
+        rows.append({"id": emp_id, "name": e["name"], "birthday": e["birthday"],
+                     "joining_date": e["joining_date"], "color": p.get("color", ""),
+                     "snack": p.get("snack", ""), "recognition": p.get("recognition", "")})
+
+    add_employees(rows, company_id, path)
+
+    return {
+        "employees": len(employees),
+        "without_preferences": sum(1 for i in employees if i not in preferences),
+        "ignored_preferences": sum(1 for i in preferences if i not in employees),
+        "invalid_dates": sum(1 for e in employees.values()
+                             if e["birthday"] is None or e["joining_date"] is None),
+        "load_problems": load_problems,
+    }
