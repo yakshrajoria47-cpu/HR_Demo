@@ -1,5 +1,5 @@
 import datetime
-
+import documents
 import pytest
 
 import auth
@@ -75,3 +75,10 @@ def test_other_companies_are_never_touched(path):
     demo_data.ensure_demo(path, TODAY)
 
     assert db.load_all(other["company_id"], path)[2][1]["name"] == "Real Person"
+
+def test_demo_has_expiring_documents(path):
+    company_id = demo_data.ensure_demo(path, TODAY)
+    due = documents.due_documents(documents.list_documents(company_id, path), TODAY, 30)
+
+    assert len(due) >= 4
+    assert any(d["status"] == "Expired" for d in due)    

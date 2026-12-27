@@ -346,6 +346,7 @@ def delete_company(company_id, path=None):
         conn.execute("DELETE FROM login_failures WHERE email IN "
                      "(SELECT email FROM users WHERE company_id = ?)", (company_id,))
         conn.execute("DELETE FROM change_requests WHERE company_id = ?", (company_id,))
+        conn.execute("DELETE FROM documents WHERE company_id = ?", (company_id,))
         conn.execute("DELETE FROM employees WHERE company_id = ?", (company_id,))
         conn.execute("DELETE FROM users WHERE company_id = ?", (company_id,))
         conn.execute("DELETE FROM companies WHERE id = ?", (company_id,))            

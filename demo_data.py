@@ -1,5 +1,6 @@
 import datetime
 import random
+import documents
 
 import auth
 import database
@@ -17,7 +18,14 @@ LAST = ["Sharma", "Verma", "Iyer", "Nair", "Gupta",
 COLORS = ["Blue", "Red", "Green", "Black", "Yellow", "Purple", "White", "Orange"]
 SNACKS = ["Pizza", "Cake", "Samosa", "Fruit", "Chocolate", "Cookies", "Chips", "Burger"]
 
-
+def build_documents(today, employees):
+    offsets = [-12, 4, 11, 19, 33, 58, 90, 180, 300]
+    kinds = ["Contract", "ID proof", "Licence", "Certificate", "Contract",
+             "Medical", "Visa/Permit", "Certificate", "Licence"]
+    return [{"employee_id": employees[i]["id"], "doc_type": kinds[i],
+             "expiry": today + datetime.timedelta(days=offset), "note": ""}
+            for i, offset in enumerate(offsets)]
+            
 def build_employees(today, count=DEMO_COUNT, seed=7):
     """Fake employees. The first 12 have a birthday or anniversary in the next
     20 days, so the demo always has something to show."""
@@ -67,7 +75,14 @@ def ensure_demo(path=None, today=None):
         company_id = row["company_id"]
 
     with database.connect(path) as conn:
+        conn.execute("DELETE FROM documents WHERE company_id = ?", (company_id,))        
         conn.execute("DELETE FROM employees WHERE company_id = ?", (company_id,))
 
-    database.add_employees(build_employees(today), company_id, path)
+    employees = build_employees(today)
+    database.add_employees(employees, company_id, path)
+
+    for d in build_documents(today, employees):
+        documents.add_document(company_id, d["employee_id"], d["doc_type"],
+                               d["expiry"], d["note"], today, path)
+
     return company_id

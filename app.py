@@ -16,7 +16,7 @@ import auth
 import onboarding
 import os
 import demo_data
-
+import documents
 
 from excel_report import build_hr_workbook
 from reports import (anniversary_report_rows, birthday_report_rows,
@@ -157,10 +157,11 @@ if not common:
 
 summary = build_event_summary(common, today.year)
 
-(tab_overview, tab_upcoming, tab_employees, tab_reports,
- tab_quality, tab_prefs, tab_digest, tab_request, tab_manage) = st.tabs(
+(tab_overview, tab_upcoming, tab_employees, tab_reports, tab_quality,
+ tab_prefs, tab_digest, tab_documents, tab_request, tab_manage) = st.tabs(
     ["Overview", "Upcoming events", "Employees", "Reports", "Data quality",
-     "Preferences", "Celebration digest", "Request a change", "Manage employees"]
+     "Preferences", "Celebration digest", "Documents", "Request a change",
+     "Manage employees"]
 )
 # ---------- Overview ----------
 with tab_overview:
@@ -635,6 +636,98 @@ with tab_digest:
                            greetings.format_greetings(drafts).encode("utf-8"),
                            file_name=f"greetings_{today.isoformat()}.txt",
                            mime="text/plain")
+# ---------- Documents ----------
+with tab_documents:
+    st.subheader("Document expiry")
+    st.caption("Track contracts, licences, IDs and certificates. Store the type and "
+               "expiry date only, never document numbers.")
+
+    if "doc_flash" in st.session_state:
+        st.success(st.session_state.pop("doc_flash"))
+
+    all_docs = documents.list_documents(company_id)
+    window = st.slider("Show documents expiring within (days)", 7, 365, 60, key="doc_window")
+    due = documents.due_documents(all_docs, today, window)
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Expired", sum(1 for d in due if d["days_left"] < 0))
+    m2.metric("Expiring soon", sum(1 for d in due if d["days_left"] >= 0))
+    m3.metric("Documents tracked", len(all_docs))
+
+    if due:
+        table_with_downloads(
+            ["Employee", "Document", "Expires", "Days left", "Status", "Note"],
+            [[d["name"], d["doc_type"], d["expiry"].isoformat(), d["days_left"],
+              d["status"], d["note"]] for d in due],
+            f"documents_due_{today.isoformat()}", "C55A11", "")
+    elif all_docs:
+        st.success("Nothing expires in this period.")
+    else:
+        st.info("No documents are tracked yet.")
+
+    if DEMO:
+        st.info("Adding, renewing and removing documents is turned off in the demo.")
+    else:
+        far = today + datetime.timedelta(days=365 * documents.MAX_YEARS_AHEAD)
+        doc_names = {i: f"{i} - {d['name']}" for i, d in sorted(common.items())}
+        add_col, manage_col = st.columns(2)
+
+        with add_col:
+            st.markdown("**Add a document**")
+
+            with st.form("doc_add"):
+                doc_emp = st.selectbox("Employee", list(doc_names), format_func=doc_names.get)
+                doc_kind = st.selectbox("Type", documents.DOC_TYPES)
+                doc_expiry = st.date_input("Expiry date",
+                                           value=today + datetime.timedelta(days=90),
+                                           min_value=documents.EARLIEST, max_value=far)
+                doc_note = st.text_input("Note (optional, no ID numbers)", max_chars=100)
+                add_go = st.form_submit_button("Add document")
+
+            if add_go:
+                try:
+                    documents.add_document(company_id, doc_emp, doc_kind, doc_expiry,
+                                           doc_note, today)
+                except (ValueError, sqlite3.Error) as error:
+                    st.error(str(error))
+                else:
+                    st.session_state["doc_flash"] = "Document added."
+                    st.rerun()
+
+        with manage_col:
+            st.markdown("**Renew or remove**")
+
+            if not all_docs:
+                st.write("Nothing to manage yet.")
+            else:
+                doc_labels = {d["id"]: f"{d['name']} - {d['doc_type']} "
+                                       f"(expires {d['expiry']:%d %b %Y})" for d in all_docs}
+
+                with st.form("doc_manage"):
+                    pick = st.selectbox("Document", list(doc_labels), format_func=doc_labels.get)
+                    new_expiry = st.date_input("New expiry date (to renew)",
+                                               value=today + datetime.timedelta(days=365),
+                                               min_value=documents.EARLIEST, max_value=far)
+                    sure = st.checkbox("Tick to confirm before removing")
+                    b1, b2 = st.columns(2)
+                    renew_go = b1.form_submit_button("Renew")
+                    remove_go = b2.form_submit_button("Remove")
+
+                if renew_go or remove_go:
+                    try:
+                        if renew_go:
+                            documents.renew_document(company_id, pick, new_expiry, today)
+                            message = "Document renewed."
+                        elif sure:
+                            documents.delete_document(company_id, pick)
+                            message = "Document removed."
+                        else:
+                            raise ValueError("Tick the box to confirm removal.")
+                    except (ValueError, sqlite3.Error) as error:
+                        st.error(str(error))
+                    else:
+                        st.session_state["doc_flash"] = message
+                        st.rerun()
 
 # ---------- Request a change ----------
 with tab_request:
@@ -705,7 +798,19 @@ with tab_request:
 with tab_manage:
     if DEMO:
         st.info("Adding, editing, deleting and importing are turned off in the demo.")
-        st.stop()    
+        st.stop()  
+        st.markdown(
+            "### Never miss a birthday or work anniversary\n"
+            "Every week you get an email with who is coming up, a ready-to-send "
+            "greeting, and a note on whether that person likes public "
+            "recognition or a private message.\n\n"
+            "- Upload your team from a spreadsheet in a minute\n"
+            "- Greetings written for each person, in a tone you choose\n"
+            "- Reports, reminders and data checks included\n"
+            "- Request changes to fit how your team works\n\n"
+            "**Try the demo below. All data here is fake.** "
+            "Questions: hrautomation.app@gmail.com")        
+
     
     st.caption("Changes are saved to employee.csv and preference.csv straight away.")
 

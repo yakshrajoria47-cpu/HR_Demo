@@ -6,6 +6,7 @@ import os
 import smtplib
 import sys
 import tomllib
+import documents
 from logging.handlers import RotatingFileHandler
 
 import digest
@@ -24,6 +25,7 @@ DEFAULTS = {
     "tone": "warm",
     "sign_off": "",
     "send_when_empty": False,
+    "document_days": 30,    
 }
 
 log = logging.getLogger("send_digest")
@@ -75,6 +77,11 @@ def load_config(path):
     if not isinstance(config["sign_off"], str) or len(config["sign_off"]) > 40:
         problems.append("sign_off must be text of 40 characters or fewer.")
 
+    doc_days = config["document_days"]
+
+    if isinstance(doc_days, bool) or not isinstance(doc_days, int) or not 1 <= doc_days <= 365:
+        problems.append("document_days must be a whole number from 1 to 365.")
+
     return config, problems
 
 
@@ -93,18 +100,25 @@ def load_smtp(env=None, secrets_path=SECRETS_FILE):
 
 
 # ---------- Content ----------
-def build_scheduled_email(data, today, config):
+def build_scheduled_email(data, today, config, docs=None):
     result = digest.build_digest(data, today, config["days_ahead"])
-    body = result["body"]
+    body, subject, count = result["body"], result["subject"], result["count"]
 
-    if result["count"] and config["include_greetings"]:
+    if count and config["include_greetings"]:
         items = greetings.build_greetings(data, today, config["days_ahead"],
                                           config["tone"], config["sign_off"])
         body += "\nGREETING DRAFTS\n---------------\n\n" + greetings.format_greetings(items)
 
+    due = documents.due_documents(docs or [], today, config["document_days"])
+
+    if due:
+        body += "\n" + documents.format_due(due)
+        subject += f"; {len(due)} document(s) need attention"
+        count += len(due)
+
     body += "\nThis email contains personal data. Please do not forward it.\n"
 
-    return {"subject": result["subject"], "body": body, "count": result["count"]}
+    return {"subject": subject, "body": body, "count": count}
 
 
 # ---------- Sent-today marker ----------
@@ -123,9 +137,9 @@ def write_last_sent(path, day):
 
 # ---------- One run ----------
 def run_digest(data, config, today, settings, state_path=STATE_FILE,
-               dry_run=False, force=False, send=digest.send_email):
+               dry_run=False, force=False, send=digest.send_email,docs=None):
     """Returns (exit_code, message). 0 means fine (including 'nothing to send')."""
-    email = build_scheduled_email(data, today, config)
+    email = build_scheduled_email(data, today, config, docs)
 
     if email["count"] == 0 and not config["send_when_empty"]:
         return 0, "Nothing coming up, so no email was sent."
@@ -150,7 +164,7 @@ def run_digest(data, config, today, settings, state_path=STATE_FILE,
         return 1, f"Could not send the email: {error}"
 
     write_last_sent(state_path, today)
-    return 0, f"Sent {email['count']} celebration(s) to {len(config['recipients'])} recipient(s)."
+    return 0, f"Sent {email['count']} item(s) to {len(config['recipients'])} recipient(s)."
 
 
 # ---------- Command line ----------
@@ -192,6 +206,7 @@ def main(argv=None):
     try:
         database.init_db()
         common = database.load_all()[2]
+        docs = documents.list_documents()
     except Exception as error:
         log.error("Could not read the database: %s", error)
         return 1
@@ -201,7 +216,7 @@ def main(argv=None):
         return 1
 
     code, message = run_digest(common, config, datetime.date.today(), load_smtp(),
-                               dry_run=args.dry_run, force=args.force)
+                               dry_run=args.dry_run, force=args.force,docs=docs)
     (log.info if code == 0 else log.error)(message)
     return code
 

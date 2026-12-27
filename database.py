@@ -63,6 +63,18 @@ CREATE TABLE IF NOT EXISTS login_failures (
     email        TEXT NOT NULL,
     attempted_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS documents (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL,
+    employee_id INTEGER NOT NULL,
+    doc_type    TEXT NOT NULL,
+    expiry_date TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (company_id, employee_id)
+        REFERENCES employees (company_id, id) ON DELETE CASCADE
+);
+
 """
 
 INSERT_SQL = ("INSERT INTO employees (company_id, id, name, birthday, joining_date, "
