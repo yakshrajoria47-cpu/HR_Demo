@@ -3,6 +3,9 @@ import getpass
 import sys
 import auth
 import database
+import digest_settings 
+import greetings 
+import send_digest
 
 
 def ask_password():
@@ -46,6 +49,28 @@ def main(argv=None):
     p.add_argument("--company", type=int, required=True)
     p.add_argument("--include-default", action="store_true",
                    help="needed to delete company 1 (your own data)")
+    p = sub.add_parser("reset-password", help="give a user a new temporary password")
+    p.add_argument("--email", required=True)
+    p = sub.add_parser("set-digest", help="set up a company's weekly email")
+    p.add_argument("--company", type=int, required=True)
+    p.add_argument("--recipients", required=True, help="comma-separated emails")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--tone", default="warm", choices=greetings.TONES)
+    p.add_argument("--sign-off", default="")
+    p.add_argument("--document-days", type=int, default=30)
+    p.add_argument("--no-greetings", action="store_true")
+    p.add_argument("--send-when-empty", action="store_true")
+
+    p = sub.add_parser("digest-switch", help="turn a company's weekly email on or off")
+    p.add_argument("--company", type=int, required=True)
+    p.add_argument("--state", required=True, choices=["on", "off"])
+
+    p = sub.add_parser("digest-status", help="show every company's weekly email setting")
+
+    p = sub.add_parser("import-digest-config",
+                       help="copy an old schedule_config.json into a company")
+    p.add_argument("--company", type=int, required=True)
+    p.add_argument("--file", default="schedule_config.json")    
 
     args = parser.parse_args(argv)
     database.init_db()
@@ -110,6 +135,46 @@ def main(argv=None):
             auth.delete_company(args.company)
             print("Company deleted.")            
 
+        elif args.cmd == "reset-password":
+            temp = auth.generate_temp_password()
+            auth.reset_password(args.email, temp)
+            print("Temporary password:", temp)
+            print("Send it only to the customer's registered email address.")
+
+        elif args.cmd == "set-digest":
+            digest_settings.save_settings(args.company, {
+                "recipients": [r.strip() for r in args.recipients.split(",")],
+                "days_ahead": args.days, "tone": args.tone, "sign_off": args.sign_off,
+                "document_days": args.document_days,
+                "include_greetings": not args.no_greetings,
+                "send_when_empty": args.send_when_empty})
+            print("Weekly email saved and turned on.")
+
+        elif args.cmd == "digest-switch":
+            digest_settings.set_enabled(args.company, args.state == "on")
+            print(f"Weekly email turned {args.state}.")
+
+        elif args.cmd == "digest-status":
+            for c in auth.list_companies():
+                s = digest_settings.get_settings(c["id"])
+
+                if s is None:
+                    state = "not set up"
+                else:
+                    state = ("ON" if s["enabled"] else "off") + " -> " + \
+                            ", ".join(s["config"]["recipients"])
+
+                print(f"{c['id']:>3}  {c['name']:<30} {state}")
+
+        elif args.cmd == "import-digest-config":
+            config, problems = send_digest.load_config(args.file)
+
+            if problems:
+                raise ValueError("; ".join(problems))
+
+            digest_settings.save_settings(args.company, config)
+            print("Settings copied and turned on.")
+            
     except ValueError as error:
         print("Error:", error)
         return 1

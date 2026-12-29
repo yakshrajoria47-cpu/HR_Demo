@@ -347,6 +347,28 @@ def delete_company(company_id, path=None):
                      "(SELECT email FROM users WHERE company_id = ?)", (company_id,))
         conn.execute("DELETE FROM change_requests WHERE company_id = ?", (company_id,))
         conn.execute("DELETE FROM documents WHERE company_id = ?", (company_id,))
+        conn.execute("DELETE FROM digest_settings WHERE company_id = ?", (company_id,))        
         conn.execute("DELETE FROM employees WHERE company_id = ?", (company_id,))
         conn.execute("DELETE FROM users WHERE company_id = ?", (company_id,))
-        conn.execute("DELETE FROM companies WHERE id = ?", (company_id,))            
+        conn.execute("DELETE FROM companies WHERE id = ?", (company_id,))          
+
+def generate_temp_password():
+    return secrets.token_urlsafe(12)          # 16 characters
+
+
+def reset_password(email, new_password, path=None):
+    """Replace a user's password and clear any lockout."""
+    email = normalise_email(email)
+    problem = check_password(new_password)
+
+    if problem:
+        raise ValueError(problem)
+
+    with connect(path) as conn:
+        cursor = conn.execute("UPDATE users SET password_hash = ? WHERE email = ?",
+                              (hash_password(new_password), email))
+
+        if cursor.rowcount == 0:
+            raise ValueError("No user with that email.")
+
+        conn.execute("DELETE FROM login_failures WHERE email = ?", (email,))          

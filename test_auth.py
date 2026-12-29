@@ -394,4 +394,26 @@ def test_delete_company_leaves_other_companies_untouched(path):
 
 def test_delete_unknown_company_fails(path):
     with pytest.raises(ValueError):
-        auth.delete_company(999, path)      
+        auth.delete_company(999, path)    
+
+def test_reset_password_replaces_it_and_clears_lockout(path):
+    account(path)
+
+    for _ in range(5):
+        auth.login("hr@acme.com", "wrong-password", NOW, path)
+
+    temp = auth.generate_temp_password()
+    auth.reset_password("HR@acme.com", temp, path)
+
+    assert auth.authenticate("hr@acme.com", PASSWORD, path) is None
+    assert auth.login("hr@acme.com", temp, NOW, path)[0] is not None
+
+
+def test_reset_rejects_unknown_user_and_weak_password(path):
+    account(path)
+
+    with pytest.raises(ValueError):
+        auth.reset_password("nobody@x.com", "a-long-password", path)
+
+    with pytest.raises(ValueError):
+        auth.reset_password("hr@acme.com", "short", path)        
