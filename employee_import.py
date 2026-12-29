@@ -6,6 +6,8 @@ import re
 import database
 import sqlite3
 
+from openpyxl import load_workbook
+
 import employee_store as store
 from helpers import InputCancelled, ask_text, ask_yes_no
 from reports import rows_to_csv_bytes
@@ -16,7 +18,8 @@ TEMPLATE_NAME = "employee_import_template.csv"
 
 REQUIRED = {"id": "ID", "name": "Name", "birthday": "Birthday",
             "joining_date": "Joining_Date"}
-OPTIONAL = ["color", "snack", "recognition"]
+OPTIONAL = ["color", "snack", "recognition"] + list(database.PROFILE_FIELDS)
+XLSX_MAX_COLUMNS = 30
 
 ALIASES = {
     "employee_id": "id", "emp_id": "id",
@@ -27,12 +30,21 @@ ALIASES = {
     "favorite_color": "color", "favourite_color": "color",
     "favorite_snack": "snack", "favourite_snack": "snack",
     "preferred_recognition": "recognition",
+    "dept": "department",
+    "job_title": "designation", "title": "designation", "position": "designation",
+    "role": "designation",
+    "mobile": "phone", "mobile_number": "phone", "phone_number": "phone",
+    "contact": "phone", "contact_number": "phone",
+    "email_address": "email", "e_mail": "email", "mail": "email",
+    "employment_status": "status", "employee_status": "status",
 }
 
 
 def template_csv_bytes():
-    text = ("ID,Name,Birthday,Joining_Date,Color,Snack,Recognition\r\n"
-            "1,Aarav Sharma,1995-03-27,2022-06-01,Blue,Pizza,Public\r\n")
+    text = ("ID,Name,Birthday,Joining_Date,Color,Snack,Recognition,"
+            "Department,Designation,Phone,Email,Status\r\n"
+            "1,Aarav Sharma,1995-03-27,2022-06-01,Blue,Pizza,Public,"
+            "Sales,Executive,+91 90000 00001,aarav@example.com,Active\r\n")
     return text.encode("utf-8-sig")
 
 
@@ -127,12 +139,90 @@ def check_row(values, taken_ids, existing_ids, today):
         if problem:
             problems.append(problem)
 
+    # Profile columns are all optional. Only the ones that were filled in are kept.
+    profile = {}
+
+    for field in database.PROFILE_FIELDS:
+        text = values.get(field, "")
+
+        if not text.strip():
+            continue
+
+        try:
+            profile[field] = database.clean_profile_value(field, text)
+        except ValueError as error:
+            problems.append(str(error))
+
     if problems:
         return None, problems
 
     return {"id": emp_id, "name": values["name"], "birthday": birthday,
             "joining_date": joining, "color": color, "snack": snack,
-            "recognition": recognition}, []
+            "recognition": recognition, **profile}, []
+
+
+def _cell_text(value):
+    """One Excel cell as plain text for the CSV checker."""
+    if value is None:
+        return ""
+
+    if isinstance(value, datetime.datetime):
+        return value.date().isoformat()
+
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+
+    return " ".join(str(value).split())
+
+
+def xlsx_to_csv_text(raw):
+    """Turn the first sheet of an .xlsx file into CSV text, one line per sheet row
+    (so line numbers match the Excel row numbers). Raises ValueError."""
+    try:
+        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except Exception as error:      # openpyxl raises many different error types
+        raise ValueError("That file could not be read as an Excel (.xlsx) file. "
+                         "Save it as .xlsx or CSV and try again.") from error
+
+    try:
+        if not workbook.worksheets:
+            raise ValueError("The Excel file has no sheets.")
+
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        sheet = workbook.worksheets[0]
+
+        for count, row in enumerate(
+                sheet.iter_rows(max_col=XLSX_MAX_COLUMNS, values_only=True), start=1):
+            if count > MAX_IMPORT_ROWS + 100:      # never read an endless sheet
+                break
+
+            writer.writerow([_cell_text(value) for value in row])
+
+        return out.getvalue()
+    finally:
+        workbook.close()
+
+
+def analyse_upload(raw, filename, existing_ids, today):
+    """Like analyse_import, but also accepts an .xlsx file (chosen by file name)."""
+    name = (filename or "").lower()
+
+    if name.endswith((".xlsx", ".xls")):
+        try:
+            if name.endswith(".xls"):
+                raise ValueError("Old .xls files are not supported. "
+                                 "Save the sheet as .xlsx or CSV and try again.")
+
+            raw = xlsx_to_csv_text(raw)
+        except ValueError as error:
+            return {"fatal": str(error), "total": 0, "accepted": [], "rejected": [],
+                    "ignored_columns": []}
+
+    return analyse_import(raw, existing_ids, today)
 
 
 def analyse_import(raw, existing_ids, today):
@@ -225,7 +315,8 @@ def add_to_memory(accepted, employees, preferences, common):
 def import_menu(employees, preferences, common):
     print("\n===== IMPORT EMPLOYEES FROM CSV =====")
     print("Required columns: ID, Name, Birthday, Joining_Date")
-    print("Optional columns: Color, Snack, Recognition")
+    print("Optional columns: Color, Snack, Recognition, Department, Designation,")
+    print("                  Phone, Email, Status")
     print("Dates: YYYY-MM-DD or DD/MM/YYYY.")
     print("Type 'template' to save an example file, or 'cancel' to go back.")
 

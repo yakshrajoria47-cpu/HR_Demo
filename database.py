@@ -17,7 +17,23 @@ NOT_PROVIDED = "Not provided"
 FIELD_COLUMNS = {
     "name": "name", "birthday": "birthday", "joining_date": "joining_date",
     "color": "color", "snack": "snack", "recognition": "recognition",
+    "department": "department", "designation": "designation",
+    "phone": "phone", "email": "email", "status": "status",
 }
+
+# Profile details kept for every employee (all optional except status)
+PROFILE_FIELDS = ("department", "designation", "phone", "email", "status")
+STATUSES = ("Active", "On leave", "Resigned", "Terminated")
+DEFAULT_STATUS = "Active"
+PROFILE_COLUMNS = {
+    "department":  "TEXT NOT NULL DEFAULT ''",
+    "designation": "TEXT NOT NULL DEFAULT ''",
+    "phone":       "TEXT NOT NULL DEFAULT ''",
+    "email":       "TEXT NOT NULL DEFAULT ''",
+    "status":      "TEXT NOT NULL DEFAULT 'Active'",
+}
+MAX_TEXT_LENGTH = 60
+PHONE_CHARACTERS = set("0123456789+-() ")
 
 SCHEMA = """
 
@@ -55,6 +71,11 @@ CREATE TABLE IF NOT EXISTS employees (
     color        TEXT NOT NULL DEFAULT '',
     snack        TEXT NOT NULL DEFAULT '',
     recognition  TEXT NOT NULL DEFAULT '',
+    department   TEXT NOT NULL DEFAULT '',
+    designation  TEXT NOT NULL DEFAULT '',
+    phone        TEXT NOT NULL DEFAULT '',
+    email        TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'Active',
     PRIMARY KEY (company_id, id)
 );
 
@@ -75,10 +96,23 @@ CREATE TABLE IF NOT EXISTS documents (
         REFERENCES employees (company_id, id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS digest_settings (
+    company_id        INTEGER PRIMARY KEY REFERENCES companies(id),
+    recipients        TEXT NOT NULL,
+    days_ahead        INTEGER NOT NULL DEFAULT 7,
+    include_greetings INTEGER NOT NULL DEFAULT 1,
+    tone              TEXT NOT NULL DEFAULT 'warm',
+    sign_off          TEXT NOT NULL DEFAULT '',
+    send_when_empty   INTEGER NOT NULL DEFAULT 0,
+    document_days     INTEGER NOT NULL DEFAULT 30,
+    enabled           INTEGER NOT NULL DEFAULT 1
+);
+
 """
 
 INSERT_SQL = ("INSERT INTO employees (company_id, id, name, birthday, joining_date, "
-              "color, snack, recognition) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+              "color, snack, recognition, department, designation, phone, email, status) "
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 
 
 @contextlib.contextmanager
@@ -105,6 +139,13 @@ def init_db(path=None):
         if "plan" not in columns:
             conn.execute("ALTER TABLE companies ADD COLUMN plan TEXT NOT NULL DEFAULT 'basic'")
 
+        # Older databases get the profile columns added, existing rows are kept
+        employee_columns = [r["name"] for r in conn.execute("PRAGMA table_info(employees)")]
+
+        for column, definition in PROFILE_COLUMNS.items():
+            if column not in employee_columns:
+                conn.execute(f"ALTER TABLE employees ADD COLUMN {column} {definition}")
+
         conn.execute("INSERT OR IGNORE INTO companies (id, name) VALUES (?, ?)",
                      (DEFAULT_COMPANY, DEFAULT_COMPANY_NAME))
 
@@ -128,6 +169,52 @@ def _to_date(text):
         return datetime.date.fromisoformat(text) if text else None
     except ValueError:
         return None
+
+
+# ---------- Profile checks ----------
+def clean_profile_value(field, value):
+    """Return the cleaned value for a profile field, or raise ValueError."""
+    text = "" if value is None else str(value).strip()
+
+    if field == "status":
+        if not text:
+            return DEFAULT_STATUS
+
+        for status in STATUSES:
+            if text.lower() == status.lower():
+                return status
+
+        raise ValueError(f"Status must be one of: {', '.join(STATUSES)}.")
+
+    if len(text) > MAX_TEXT_LENGTH:
+        raise ValueError(f"{field.capitalize()} is too long (maximum {MAX_TEXT_LENGTH}).")
+
+    if field == "email" and text:
+        name, _, domain = text.partition("@")
+
+        if not name or "." not in domain or " " in text or domain.startswith(".") \
+                or domain.endswith("."):
+            raise ValueError("Email address is not valid.")
+
+    if field == "phone" and text:
+        digits = [c for c in text if c.isdigit()]
+
+        if not set(text) <= PHONE_CHARACTERS or not 7 <= len(digits) <= 15:
+            raise ValueError("Phone number must have 7 to 15 digits "
+                             "(only digits, spaces, + - and brackets are allowed).")
+
+    return text
+
+
+def clean_profile(values):
+    """Clean a dict of profile fields. Missing fields get their defaults."""
+    values = values or {}
+    unknown = set(values) - set(PROFILE_FIELDS)
+
+    if unknown:
+        raise ValueError(f"Unknown profile field: {sorted(unknown)[0]}")
+
+    return {field: clean_profile_value(field, values.get(field)) for field in PROFILE_FIELDS}
 
 
 # ---------- Reading ----------
@@ -155,12 +242,25 @@ def load_all(company_id=DEFAULT_COMPANY, path=None):
     return employees, preferences, common
 
 
+def load_profiles(company_id=DEFAULT_COMPANY, path=None):
+    """Returns {employee id: {department, designation, phone, email, status}}."""
+    with connect(path) as conn:
+        rows = conn.execute("SELECT * FROM employees WHERE company_id = ? ORDER BY id",
+                            (company_id,)).fetchall()
+
+    return {row["id"]: {field: row[field] for field in PROFILE_FIELDS} for row in rows}
+
+
 # ---------- Writing ----------
 def add_employees(emps, company_id=DEFAULT_COMPANY, path=None):
     """Add many employees in one step: either all are saved, or none."""
-    rows = [(company_id, e["id"], e["name"], _to_text(e["birthday"]),
-             _to_text(e["joining_date"]), e["color"], e["snack"], e["recognition"])
-            for e in emps]
+    rows = []
+
+    for e in emps:
+        profile = clean_profile({f: e.get(f) for f in PROFILE_FIELDS if f in e})
+        rows.append((company_id, e["id"], e["name"], _to_text(e["birthday"]),
+                     _to_text(e["joining_date"]), e["color"], e["snack"], e["recognition"],
+                     *(profile[f] for f in PROFILE_FIELDS)))
 
     try:
         with connect(path) as conn:
@@ -183,10 +283,37 @@ def update_field(emp_id, field, value, company_id=DEFAULT_COMPANY, path=None):
     if isinstance(value, datetime.date):
         value = value.isoformat()
 
+    if field in PROFILE_FIELDS:
+        value = clean_profile_value(field, value)
+
     with connect(path) as conn:
         cursor = conn.execute(
             f"UPDATE employees SET {column} = ? WHERE company_id = ? AND id = ?",
             (value, company_id, emp_id))
+
+        if cursor.rowcount == 0:
+            raise ValueError("Employee not found.")
+
+
+def set_profile(emp_id, values, company_id=DEFAULT_COMPANY, path=None):
+    """Change several profile fields at once. Only the fields given are changed.
+    If any value is invalid, nothing is changed."""
+    cleaned = {field: clean_profile_value(field, value) for field, value in values.items()
+               if field in PROFILE_FIELDS}
+    unknown = set(values) - set(PROFILE_FIELDS)
+
+    if unknown:
+        raise ValueError(f"Unknown profile field: {sorted(unknown)[0]}")
+
+    if not cleaned:
+        return
+
+    assignments = ", ".join(f"{field} = ?" for field in cleaned)
+
+    with connect(path) as conn:
+        cursor = conn.execute(
+            f"UPDATE employees SET {assignments} WHERE company_id = ? AND id = ?",
+            (*cleaned.values(), company_id, emp_id))
 
         if cursor.rowcount == 0:
             raise ValueError("Employee not found.")

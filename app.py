@@ -9,6 +9,7 @@ import smtplib
 import report_mail
 import digest
 import employee_import
+import employee_filter
 import greetings
 import database
 import sqlite3
@@ -17,6 +18,7 @@ import onboarding
 import os
 import demo_data
 import documents
+import digest_settings
 
 from excel_report import build_hr_workbook
 from reports import (anniversary_report_rows, birthday_report_rows,
@@ -93,6 +95,16 @@ def load_data(company_id):
     common = database.load_all(company_id)[2]
     return common, [], None
 
+
+@st.cache_data
+def load_profiles(company_id):
+    return database.load_profiles(company_id)
+
+
+def clear_data():
+    load_data.clear()
+    load_profiles.clear()
+
     
 
 
@@ -126,6 +138,7 @@ def table_with_downloads(headers, rows, name, color, empty_message):
 
 # ---------- Load ----------
 common, errors, problem = load_data(company_id)
+profiles = load_profiles(company_id)
 today = datetime.date.today()
 
 st.title("HR Dashboard")
@@ -135,10 +148,10 @@ with st.sidebar:
     st.header("Data")
 
     if st.button("Reload data"):
-        load_data.clear()
+        clear_data()
         st.rerun()
 
-    st.caption("Click after editing employee.csv or preference.csv.")
+    st.caption("Click to refresh the data on screen.")
 
     st.write(f"**{user['company_name']}**")
     st.caption(f"{user['email']} - {auth.PLANS[plan]['label']} plan")
@@ -262,22 +275,38 @@ with tab_upcoming:
 
 # ---------- Employees ----------
 with tab_employees:
-    query = st.text_input("Search by name or ID").strip().lower()
+    query = st.text_input("Search by name, ID, department or designation").strip()
+
+    options = employee_filter.filter_options(common, profiles)
+    f1, f2, f3 = st.columns(3)
+    pick_departments = f1.multiselect("Department", options["department"],
+                                      key="filter_department")
+    pick_designations = f2.multiselect("Designation", options["designation"],
+                                       key="filter_designation")
+    pick_statuses = f3.multiselect("Employment status", options["status"],
+                                   key="filter_status")
+
+    matching = employee_filter.filter_employees(
+        common, profiles, query, pick_departments, pick_designations, pick_statuses)
 
     rows = []
 
-    for emp_id, d in sorted(common.items()):
-        if query and query not in d["name"].lower() and query != str(emp_id):
-            continue
-
+    for emp_id in matching:
+        d = common[emp_id]
         joined = d["joining_date"]
+        profile = profiles.get(emp_id, {})
 
         rows.append({
             "ID": emp_id,
             "Name": d["name"],
+            "Department": profile.get("department", ""),
+            "Designation": profile.get("designation", ""),
+            "Status": profile.get("status", "Active"),
             "Birthday": date_text(d["birthday"]),
             "Joining date": date_text(joined),
             "Years of service": years_between(joined, today) if joined and joined <= today else None,
+            "Phone": profile.get("phone", ""),
+            "Email": profile.get("email", ""),
             "Color": clean_pref(d["color"]),
             "Snack": clean_pref(d["snack"]),
             "Recognition": clean_pref(d["recognition"]),
@@ -287,6 +316,19 @@ with tab_employees:
 
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+        export_headers = list(rows[0])
+        export_rows = [["" if v is None else v for v in r.values()] for r in rows]
+        e1, e2 = st.columns(2)
+        e1.download_button("Download CSV", rows_to_csv_bytes(export_headers, export_rows),
+                           file_name=f"employees_{today.isoformat()}.csv",
+                           mime="text/csv", key="employees_csv")
+        e2.download_button(
+            "Download Excel", rows_to_xlsx_bytes(export_headers, export_rows, "2E7D32"),
+            file_name=f"employees_{today.isoformat()}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="employees_xlsx")
+        st.caption("The downloads contain exactly the rows shown above.")
     else:
         st.info("No employees match that search.")
 
@@ -294,7 +336,7 @@ with tab_employees:
 with tab_reports:
     st.subheader("Full Excel workbook")
 
-    workbook = build_hr_workbook(common, errors, today)
+    workbook = build_hr_workbook(common, errors, today, profiles)
     buffer = io.BytesIO()
     workbook.save(buffer)
 
@@ -636,6 +678,53 @@ with tab_digest:
                            greetings.format_greetings(drafts).encode("utf-8"),
                            file_name=f"greetings_{today.isoformat()}.txt",
                            mime="text/plain")
+    st.divider()
+    st.subheader("Weekly email")
+
+    if DEMO:
+        st.info("Weekly email settings are turned off in the demo.")
+    else:
+        saved = digest_settings.get_settings(company_id)
+        current = saved["config"] if saved else digest_settings.DEFAULTS
+
+        with st.form("weekly_email"):
+            turn_on = st.checkbox("Send the weekly email",
+                                  value=saved["enabled"] if saved else False)
+            to_text = st.text_input("Send to (comma-separated emails, up to 20)",
+                                    value=", ".join(current["recipients"]))
+            w1, w2 = st.columns(2)
+            w_days = w1.slider("Days to include", 1, 60, current["days_ahead"])
+            w_doc_days = w2.slider("Warn about documents expiring within (days)",
+                                   1, 365, current["document_days"])
+            w_tone = st.selectbox("Greeting tone", greetings.TONES,
+                                  index=greetings.TONES.index(current["tone"]))
+            w_sign = st.text_input("Sign greetings as (optional)",
+                                   value=current["sign_off"], max_chars=40)
+            w_greet = st.checkbox("Include greeting drafts",
+                                  value=current["include_greetings"])
+            w_empty = st.checkbox("Send even when nothing is coming up",
+                                  value=current["send_when_empty"])
+            save_weekly = st.form_submit_button("Save")
+
+        if save_weekly:
+            recipients, invalid = digest.parse_recipients(to_text)
+
+            if invalid or not recipients:
+                st.error("Check these addresses: " + (", ".join(invalid) or "none given"))
+            else:
+                try:
+                    digest_settings.save_settings(company_id, {
+                        "recipients": recipients, "days_ahead": w_days,
+                        "document_days": w_doc_days, "tone": w_tone,
+                        "sign_off": w_sign.strip(), "include_greetings": w_greet,
+                        "send_when_empty": w_empty}, enabled=turn_on)
+                except (ValueError, sqlite3.Error) as error:
+                    st.error(str(error))
+                else:
+                    st.success("Saved." if turn_on else "Saved, but the weekly email is switched off.")
+
+        st.caption("Emails go out on the schedule the service runs on (usually every Monday).")
+                
 # ---------- Documents ----------
 with tab_documents:
     st.subheader("Document expiry")
@@ -812,7 +901,7 @@ with tab_manage:
             "Questions: hrautomation.app@gmail.com")        
 
     
-    st.caption("Changes are saved to employee.csv and preference.csv straight away.")
+    st.caption("Changes are saved straight away.")
 
     # Messages that must survive the page reload after a change
     if "flash" in st.session_state:
@@ -841,6 +930,15 @@ with tab_manage:
             snack = col4.text_input("Favorite snack")
             recognition = col5.selectbox("Recognition", employee_store.RECOGNITION_CHOICES)
 
+            col6, col7, col8 = st.columns(3)
+            new_department = col6.text_input("Department (optional)")
+            new_designation = col7.text_input("Designation (optional)")
+            new_status = col8.selectbox("Employment status", database.STATUSES)
+
+            col9, col10 = st.columns(2)
+            new_phone = col9.text_input("Phone (optional)")
+            new_email = col10.text_input("Email (optional)")
+
             submitted = st.form_submit_button("Add employee")
 
         if submitted:
@@ -852,6 +950,13 @@ with tab_manage:
             }
             problems = employee_store.validate_new_employee(emp, set(common), today)
 
+            try:
+                emp.update(database.clean_profile({
+                    "department": new_department, "designation": new_designation,
+                    "phone": new_phone, "email": new_email, "status": new_status}))
+            except ValueError as error:
+                problems = list(problems) + [str(error)]
+
             if problems:
                 show_errors(problems)
             else:
@@ -861,7 +966,7 @@ with tab_manage:
                     st.error(f"Could not save: {error}")
                 else:
                     st.session_state["flash"] = f"Added {emp['name']} (ID {emp['id']})."
-                    load_data.clear()
+                    clear_data()
                     st.rerun()
 
     # ----- Update -----
@@ -878,12 +983,23 @@ with tab_manage:
             "Favorite color": ("Color", "color", config.PREFERENCE_FILE),
             "Favorite snack": ("Snack", "snack", config.PREFERENCE_FILE),
             "Recognition": ("Recognition", "recognition", config.PREFERENCE_FILE),
+            "Department": ("Department", "department", None),
+            "Designation": ("Designation", "designation", None),
+            "Phone": ("Phone", "phone", None),
+            "Email": ("Email", "email", None),
+            "Employment status": ("Status", "status", None),
         }
         field_label = st.selectbox("Field to change", list(field_options), key="update_field")
         csv_field, dict_field, file_path = field_options[field_label]
 
-        current = details[dict_field]
-        st.write(f"Current value: **{date_text(current) if isinstance(current, datetime.date) else current}**")
+        if dict_field in database.PROFILE_FIELDS:
+            current = profiles.get(emp_id, {}).get(dict_field, "")
+        else:
+            current = details[dict_field]
+
+        shown = (date_text(current) if isinstance(current, datetime.date)
+                 else (current or "Not provided"))
+        st.write(f"Current value: **{shown}**")
 
         with st.form("update_form", clear_on_submit=False):
             new_value = None
@@ -898,6 +1014,8 @@ with tab_manage:
                                           min_value=earliest or datetime.date(1960, 1, 1), max_value=latest)
             elif dict_field == "recognition":
                 new_value = st.selectbox("New recognition", employee_store.RECOGNITION_CHOICES)
+            elif dict_field == "status":
+                new_value = st.selectbox("New status", database.STATUSES)
             else:
                 new_value = st.text_input("New value").strip()
 
@@ -907,7 +1025,9 @@ with tab_manage:
             if new_value is None:
                 st.error("No valid birthday is possible with the current joining date. Fix that first.")
             else:
-                if dict_field == "name":
+                if dict_field in database.PROFILE_FIELDS:
+                    problem = None      # database.update_field checks these
+                elif dict_field == "name":
                     problem = employee_store.check_name(new_value)
                 elif dict_field in ("color", "snack"):
                     problem = employee_store.check_preference(new_value, field_label)
@@ -928,7 +1048,7 @@ with tab_manage:
                         st.error(f"Update failed: {error}")
                     else:
                         st.session_state["flash"] = f"Updated {field_label.lower()} for {details['name']}."
-                        load_data.clear()
+                        clear_data()
                         st.rerun()
 
     # ----- Delete -----
@@ -955,25 +1075,27 @@ with tab_manage:
                     st.error(f"Deletion failed: {error}")
                 else:
                     st.success("Employee deleted successfully!")
-                    load_data.clear()
+                    clear_data()
                     st.rerun() 
     # ----- Import -----
     with import_tab:
-        st.write("Upload a CSV with **ID, Name, Birthday, Joining_Date** (required) and "
-                 "**Color, Snack, Recognition** (optional). Dates can be YYYY-MM-DD or "
-                 "DD/MM/YYYY. IDs that already exist are skipped, never overwritten.")
+        st.write("Upload a CSV or Excel (.xlsx) file with **ID, Name, Birthday, "
+                 "Joining_Date** (required) and **Department, Designation, Phone, Email, "
+                 "Status, Color, Snack, Recognition** (optional). Dates can be YYYY-MM-DD "
+                 "or DD/MM/YYYY. IDs that already exist are skipped, never overwritten.")
 
         st.download_button("Download an example file",
                            employee_import.template_csv_bytes(),
                            file_name=employee_import.TEMPLATE_NAME, mime="text/csv")
 
-        uploaded = st.file_uploader("CSV file", type=["csv"], key="import_file")
+        uploaded = st.file_uploader("CSV or Excel file", type=["csv", "xlsx"],
+                                    key="import_file")
 
         if uploaded is not None:
             if uploaded.size > employee_import.MAX_FILE_BYTES:
                 st.error("That file is larger than 1 MB. Split it into smaller files.")
             else:
-                outcome = employee_import.analyse_import(uploaded.getvalue(),
+                outcome = employee_import.analyse_upload(uploaded.getvalue(), uploaded.name,
                                                          set(common), today)
 
                 if outcome["fatal"]:
@@ -1000,8 +1122,12 @@ with tab_manage:
                         st.subheader("Ready to import")
                         st.dataframe(pd.DataFrame([
                             {"ID": e["id"], "Name": e["name"],
+                             "Department": e.get("department", ""),
+                             "Designation": e.get("designation", ""),
+                             "Status": e.get("status", "Active"),
                              "Birthday": e["birthday"].isoformat(),
                              "Joining date": e["joining_date"].isoformat(),
+                             "Phone": e.get("phone", ""), "Email": e.get("email", ""),
                              "Color": e["color"], "Snack": e["snack"],
                              "Recognition": e["recognition"]}
                             for e in accepted]), hide_index=True)
@@ -1014,7 +1140,7 @@ with tab_manage:
                             else:
                                 st.session_state["flash"] = (
                                     f"Imported {len(accepted)} employee(s).")
-                                load_data.clear()
+                                clear_data()
                                 st.rerun()
                     else:
-                        st.info("No valid rows to import.")                    
+                        st.info("No valid rows to import.")

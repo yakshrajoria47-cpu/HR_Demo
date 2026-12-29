@@ -6,12 +6,14 @@ from openpyxl.formatting.rule import DataBarRule, FormulaRule
 from openpyxl.styles import Alignment, Font
 from excel_style import BORDER, HEADER_COLOR, add_table_sheet, color_event_column, save_workbook_safely, solid, style_header
 from events import build_event_summary, get_monthly_events, get_upcoming_events
-from helpers import clean_pref, date_in_year, days_away_label, years_between
+import employee_export
+from helpers import date_in_year, days_away_label
 from preferences import preference_counts
 from quality import build_quality_report
 
-def build_hr_workbook(data, errors, today):
-    """Build the full multi-sheet HR workbook and return it (not saved yet)."""
+def build_hr_workbook(data, errors, today, profiles=None):
+    """Build the full multi-sheet HR workbook and return it (not saved yet).
+    Pass profiles (from database.load_profiles) to add the profile columns."""
     year = today.year
     month_label = calendar.month_name[today.month]
 
@@ -159,22 +161,10 @@ def build_hr_workbook(data, errors, today):
     color_event_column(ws, "E")
 
     # =============== SHEET 4: ALL EMPLOYEES ===============
-    employee_rows = []
+    headers, employee_rows, date_columns = employee_export.sheet_rows(data, profiles, today)
 
-    for emp_id, d in sorted(data.items()):
-        joined = d["joining_date"]
-
-        employee_rows.append([
-            emp_id, d["name"], d["birthday"], joined,
-            years_between(joined, today) if joined and joined <= today else "",
-            clean_pref(d["color"]), clean_pref(d["snack"]), clean_pref(d["recognition"])
-        ])
-
-    add_table_sheet(
-        wb, "All Employees",
-        ["ID", "Name", "Birthday", "Joining Date", "Years of Service",
-         "Color", "Snack", "Recognition"],
-        employee_rows, "2E7D32", date_columns=(3, 4))
+    add_table_sheet(wb, "All Employees", headers, employee_rows, "2E7D32",
+                    date_columns=date_columns)
 
     # =============== SHEET 5: PREFERENCES ===============
     total = len(data)

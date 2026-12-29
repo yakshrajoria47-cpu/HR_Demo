@@ -17,6 +17,9 @@ LAST = ["Sharma", "Verma", "Iyer", "Nair", "Gupta",
         "Khan", "Reddy", "Das", "Mehta", "Joshi"]
 COLORS = ["Blue", "Red", "Green", "Black", "Yellow", "Purple", "White", "Orange"]
 SNACKS = ["Pizza", "Cake", "Samosa", "Fruit", "Chocolate", "Cookies", "Chips", "Burger"]
+DEPARTMENTS = ["Sales", "Finance", "Operations", "HR", "IT", "Support"]
+DESIGNATIONS = ["Executive", "Senior Executive", "Analyst", "Team Lead", "Manager"]
+
 
 def build_documents(today, employees):
     offsets = [-12, 4, 11, 19, 33, 58, 90, 180, 300]
@@ -25,7 +28,8 @@ def build_documents(today, employees):
     return [{"employee_id": employees[i]["id"], "doc_type": kinds[i],
              "expiry": today + datetime.timedelta(days=offset), "note": ""}
             for i, offset in enumerate(offsets)]
-            
+
+
 def build_employees(today, count=DEMO_COUNT, seed=7):
     """Fake employees. The first 12 have a birthday or anniversary in the next
     20 days, so the demo always has something to show."""
@@ -49,10 +53,18 @@ def build_employees(today, count=DEMO_COUNT, seed=7):
         else:
             joining = datetime.date(join_year, rng.randint(1, 12), rng.randint(1, 28))
 
+        # Fake contact details: obviously fake phone numbers and example.com emails
+        email_name = name.lower().replace(" ", ".")
+
         employees.append({
             "id": i + 1, "name": name, "birthday": birthday, "joining_date": joining,
             "color": COLORS[i % len(COLORS)], "snack": SNACKS[(i * 3) % len(SNACKS)],
             "recognition": "Public" if i % 3 else "Private",
+            "department": DEPARTMENTS[i % len(DEPARTMENTS)],
+            "designation": DESIGNATIONS[(i * 2) % len(DESIGNATIONS)],
+            "phone": f"+91 90000 {i + 1:05d}",
+            "email": f"{email_name}@example.com",
+            "status": "On leave" if i % 10 == 9 else "Active",
         })
 
     return employees
@@ -75,7 +87,7 @@ def ensure_demo(path=None, today=None):
         company_id = row["company_id"]
 
     with database.connect(path) as conn:
-        conn.execute("DELETE FROM documents WHERE company_id = ?", (company_id,))        
+        conn.execute("DELETE FROM documents WHERE company_id = ?", (company_id,))
         conn.execute("DELETE FROM employees WHERE company_id = ?", (company_id,))
 
     employees = build_employees(today)
