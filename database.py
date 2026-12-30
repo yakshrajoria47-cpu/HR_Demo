@@ -331,6 +331,48 @@ def set_profile(emp_id, values, company_id=DEFAULT_COMPANY, path=None):
             raise ValueError("Employee not found.")
 
 
+def update_employees(changes, company_id=DEFAULT_COMPANY, path=None):
+    """Change several fields of several existing employees at once.
+    changes: [{'id': 1, 'values': {'color': 'Blue', 'department': 'Sales'}}].
+    Either every change is saved or none is. Returns how many employees changed."""
+    prepared = []
+
+    for change in changes:
+        values = change["values"]
+
+        if not values:
+            continue
+
+        assignments, params = [], []
+
+        for field, value in values.items():
+            column = FIELD_COLUMNS.get(field)
+
+            if column is None:
+                raise ValueError(f"Unknown field: {field}")
+
+            if isinstance(value, datetime.date):
+                value = value.isoformat()
+
+            if field in PROFILE_FIELDS:
+                value = clean_profile_value(field, value)
+
+            assignments.append(f"{column} = ?")
+            params.append(value)
+
+        prepared.append((f"UPDATE employees SET {', '.join(assignments)} "
+                         "WHERE company_id = ? AND id = ?",
+                         (*params, company_id, change["id"])))
+
+    with connect(path) as conn:
+        for sql, params in prepared:
+            if conn.execute(sql, params).rowcount == 0:
+                raise ValueError(f"Employee {params[-1]} was not found. "
+                                 "Nothing was changed.")
+
+    return len(prepared)
+
+
 def delete_employee(emp_id, company_id=DEFAULT_COMPANY, path=None):
     with connect(path) as conn:
         cursor = conn.execute("DELETE FROM employees WHERE company_id = ? AND id = ?",
