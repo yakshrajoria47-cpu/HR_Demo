@@ -108,6 +108,18 @@ CREATE TABLE IF NOT EXISTS digest_settings (
     enabled           INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS attendance (
+    company_id   INTEGER NOT NULL,
+    employee_id  INTEGER NOT NULL,
+    day          TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    late_minutes INTEGER NOT NULL DEFAULT 0,
+    note         TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (company_id, employee_id, day),
+    FOREIGN KEY (company_id, employee_id)
+        REFERENCES employees (company_id, id) ON DELETE CASCADE
+);
+
 """
 
 INSERT_SQL = ("INSERT INTO employees (company_id, id, name, birthday, joining_date, "

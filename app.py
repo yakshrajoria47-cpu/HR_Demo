@@ -10,6 +10,7 @@ import report_mail
 import digest
 import employee_import
 import employee_filter
+import attendance
 import greetings
 import database
 import sqlite3
@@ -170,11 +171,11 @@ if not common:
 
 summary = build_event_summary(common, today.year)
 
-(tab_overview, tab_upcoming, tab_employees, tab_reports, tab_quality,
- tab_prefs, tab_digest, tab_documents, tab_request, tab_manage) = st.tabs(
-    ["Overview", "Upcoming events", "Employees", "Reports", "Data quality",
-     "Preferences", "Celebration digest", "Documents", "Request a change",
-     "Manage employees"]
+(tab_overview, tab_upcoming, tab_employees, tab_attendance, tab_reports,
+ tab_quality, tab_prefs, tab_digest, tab_documents, tab_request, tab_manage) = st.tabs(
+    ["Overview", "Upcoming events", "Employees", "Attendance", "Reports",
+     "Data quality", "Preferences", "Celebration digest", "Documents",
+     "Request a change", "Manage employees"]
 )
 # ---------- Overview ----------
 with tab_overview:
@@ -331,6 +332,95 @@ with tab_employees:
         st.caption("The downloads contain exactly the rows shown above.")
     else:
         st.info("No employees match that search.")
+
+# ---------- Attendance ----------
+with tab_attendance:
+    sheet = attendance.roster(company_id)
+
+    if not sheet:
+        st.info("There are no active employees to mark attendance for.")
+    else:
+        mark_tab, month_tab = st.tabs(["Mark attendance", "Monthly summary"])
+
+        with mark_tab:
+            day = st.date_input(
+                "Date", value=today, max_value=today, key="att_day",
+                min_value=today - datetime.timedelta(days=attendance.MAX_DAYS_BACK))
+
+            if day.weekday() in attendance.WEEKLY_OFF:
+                st.info(f"{day:%A} is a weekly off day. You can still mark it if "
+                        "someone worked.")
+
+            earlier = attendance.load_day(company_id, day)
+            st.caption("Everyone starts as Present. Change only the exceptions, then "
+                       "press Save. Saving again for the same date replaces the earlier "
+                       "marks." if not earlier else
+                       "Attendance for this date was saved before. Saving replaces it.")
+
+            table = pd.DataFrame([
+                {"ID": emp_id, "Employee": name,
+                 "Status": earlier.get(emp_id, {}).get("status", "Present"),
+                 "Late (minutes)": earlier.get(emp_id, {}).get("late_minutes", 0),
+                 "Note": earlier.get(emp_id, {}).get("note", "")}
+                for emp_id, name in sheet])
+
+            with st.form("attendance_form"):
+                edited = st.data_editor(
+                    table, hide_index=True, disabled=["ID", "Employee"],
+                    key=f"att_editor_{day.isoformat()}",
+                    column_config={
+                        "Status": st.column_config.SelectboxColumn(
+                            options=list(attendance.STATUSES), required=True),
+                        "Late (minutes)": st.column_config.NumberColumn(
+                            min_value=0, max_value=attendance.MAX_LATE_MINUTES, step=5),
+                        "Note": st.column_config.TextColumn(max_chars=attendance.MAX_NOTE),
+                    })
+                save_attendance = st.form_submit_button("Save attendance", disabled=DEMO)
+
+            if DEMO:
+                st.info("Saving is turned off in the demo, but you can look around.")
+
+            if save_attendance:
+                entries = [{"employee_id": int(r["ID"]), "status": r["Status"],
+                            "late_minutes": 0 if pd.isna(r["Late (minutes)"])
+                            else int(r["Late (minutes)"]),
+                            "note": "" if pd.isna(r["Note"]) else str(r["Note"])}
+                           for _, r in edited.iterrows()]
+
+                try:
+                    attendance.save_day(company_id, day, entries, today)
+                except (ValueError, sqlite3.Error) as error:
+                    st.error(str(error))
+                else:
+                    counts = Counter(e["status"] for e in entries)
+                    st.success(f"Saved attendance for {day:%A, %d %B %Y}: " +
+                               ", ".join(f"{counts[s]} {s.lower()}"
+                                         for s in attendance.STATUSES if counts[s]) + ".")
+
+        with month_tab:
+            years = list(range(today.year, today.year - 4, -1))
+            m1, m2 = st.columns(2)
+            pick_year = m1.selectbox("Year", years, key="att_year")
+            pick_month = m2.selectbox("Month", list(range(1, 13)), index=today.month - 1,
+                                      format_func=lambda m: calendar.month_name[m],
+                                      key="att_month")
+
+            summary_rows = attendance.month_summary(company_id, pick_year, pick_month, today)
+            headers = ["ID", "Employee", "Working days", "Present", "Late", "Half day",
+                       "Absent", "On leave", "Not recorded"]
+
+            if not any(r["present"] + r["late"] + r["half_day"] + r["absent"] + r["on_leave"]
+                       for r in summary_rows):
+                st.info("No attendance has been saved for this month yet.")
+            else:
+                table_with_downloads(
+                    headers,
+                    [[r["id"], r["name"], r["working_days"], r["present"], r["late"],
+                      r["half_day"], r["absent"], r["on_leave"], r["not_recorded"]]
+                     for r in summary_rows],
+                    f"attendance_{pick_year}_{pick_month:02d}", "1F4E78", "")
+                st.caption("Working days exclude Sundays and days before the person joined. "
+                           "'Not recorded' means nobody marked that working day.")
 
 # ---------- Reports ----------
 with tab_reports:
